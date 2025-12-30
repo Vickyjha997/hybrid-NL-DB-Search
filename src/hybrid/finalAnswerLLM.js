@@ -3,9 +3,6 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
 export async function finalNaturalAnswer(question, sql, rows, context = null, conversationHistory = null) {
-  // #region agent log
-  fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'finalAnswerLLM.js:5',message:'Answer function called',data:{question,rowCount:rows?.length||0,hasContext:!!context,firstRow:rows?.[0],hasIdentifier:rows?.[0]?Object.keys(rows[0]).some(k=>k.includes('name')||k.includes('title')||k.includes('amount')):false},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'B,D'})}).catch(()=>{});
-  // #endregion
   const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
   const model = genAI.getGenerativeModel({
@@ -282,10 +279,6 @@ Use previous conversation context to understand references and maintain consiste
   const resp = await model.generateContent(input);
   const rawResponse = resp.response.text().trim();
   const formattedAnswer = rawResponse; // Currently same as raw, but allows for future formatting logic
-  
-  // #region agent log
-  fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'finalAnswerLLM.js:103',message:'Answer generated',data:{answer:formattedAnswer,answerLength:formattedAnswer?.length||0,isEmpty:!formattedAnswer||formattedAnswer.trim().length===0},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'D'})}).catch(()=>{});
-  // #endregion
   
   // Return both raw and formatted for storage
   return {

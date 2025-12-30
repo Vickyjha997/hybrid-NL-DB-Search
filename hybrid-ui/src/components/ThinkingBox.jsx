@@ -121,25 +121,7 @@ export default function ThinkingBox({ thoughts, analysis, isStreaming = false })
                 </div>
               )}
 
-              {/* Rephrased Question */}
-              {analysis.rephrasedQuestion && (
-                <div style={{ marginTop: "18px" }}>
-                  <h6 style={{ margin: "0 0 10px 0", color: "#666", fontSize: "15px", fontWeight: "bold" }}>
-                    🔄 Rephrased Question:
-                  </h6>
-                  <div style={{ 
-                    background: "white", 
-                    padding: "15px", 
-                    borderRadius: "8px",
-                    fontSize: "15px",
-                    color: "#1976d2",
-                    fontStyle: "italic",
-                    lineHeight: "1.7"
-                  }}>
-                    {analysis.rephrasedQuestion}
-                  </div>
-                </div>
-              )}
+              {/* Rephrased Question - Hidden in ThinkingBox, shown as editable in confirmation section */}
 
               {/* Query Plan */}
               {analysis.queryPlan && (

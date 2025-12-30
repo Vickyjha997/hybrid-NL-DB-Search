@@ -20,6 +20,7 @@ export default function FloatingWidget() {
   const [analysisThoughts, setAnalysisThoughts] = useState("");
   const [waitingForConfirmation, setWaitingForConfirmation] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [editedRephrasedQuestion, setEditedRephrasedQuestion] = useState("");
 
   // Log state changes for debugging
   useEffect(() => {
@@ -51,6 +52,7 @@ export default function FloatingWidget() {
         // Fallback to non-streaming
         const analysisRes = await analyzeQuestion(question, false);
         setAnalysis(analysisRes.analysis);
+        setEditedRephrasedQuestion(analysisRes.analysis?.rephrasedQuestion || question);
         if (analysisRes.session_id) {
           setSessionId(analysisRes.session_id);
         }
@@ -119,6 +121,8 @@ export default function FloatingWidget() {
               // #endregion
               setAnalysis(finalAnalysis);
               setAnalysisThoughts(finalAnalysis.thoughts || accumulatedThoughts);
+              // Initialize edited rephrased question with the analysis rephrased question
+              setEditedRephrasedQuestion(finalAnalysis.rephrasedQuestion || question);
               // Set waitingForConfirmation immediately when complete event arrives
               setWaitingForConfirmation(true);
               setIsStreaming(false);
@@ -140,15 +144,18 @@ export default function FloatingWidget() {
           const cleaned = accumulatedAnswer.replace(/```json|```/g, "").trim();
           finalAnalysis = JSON.parse(cleaned);
           setAnalysis(finalAnalysis);
+          setEditedRephrasedQuestion(finalAnalysis.rephrasedQuestion || question);
         } catch (e) {
           // Use fallback
-          setAnalysis({
+          const fallbackAnalysis = {
             analysis: "Analyzing question...",
             assumptions: [],
             corrections: [],
             rephrasedQuestion: question,
             queryPlan: "Will generate SQL query"
-          });
+          };
+          setAnalysis(fallbackAnalysis);
+          setEditedRephrasedQuestion(question);
         }
       }
 
@@ -169,19 +176,22 @@ export default function FloatingWidget() {
       try {
         const analysisRes = await analyzeQuestion(question, false);
         setAnalysis(analysisRes.analysis);
+        setEditedRephrasedQuestion(analysisRes.analysis?.rephrasedQuestion || question);
         if (analysisRes.session_id) {
           setSessionId(analysisRes.session_id);
         }
         setWaitingForConfirmation(true);
       } catch (fallbackError) {
         console.error("Fallback analysis also failed:", fallbackError);
-        setAnalysis({
+        const fallbackAnalysis = {
           analysis: "Error analyzing question. Proceeding with SQL generation...",
           assumptions: [],
           corrections: [],
           rephrasedQuestion: question,
           queryPlan: "Will generate SQL query"
-        });
+        };
+        setAnalysis(fallbackAnalysis);
+        setEditedRephrasedQuestion(question);
         setWaitingForConfirmation(true);
       }
     } finally {
@@ -197,6 +207,9 @@ export default function FloatingWidget() {
     setWaitingForConfirmation(false);
     setIsStreaming(true);
     
+    // Use the edited rephrased question if available, otherwise use original question
+    const questionToUse = editedRephrasedQuestion.trim() || currentQuestion;
+    
     // Clear previous SQL generation thoughts to avoid duplicates
     setAnalysis(prev => {
       const { sqlGeneration, ...rest } = prev || {};
@@ -205,26 +218,27 @@ export default function FloatingWidget() {
     
     try {
       // Step 2: Generate SQL and get answer with streaming
-      const stream = await askQuestion(currentQuestion, analysisThoughts, true);
+      // Use the edited rephrased question for SQL generation
+      const stream = await askQuestion(questionToUse, analysisThoughts, true);
       
       if (!stream) {
         // Fallback to non-streaming
-        const res = await askQuestion(currentQuestion, analysisThoughts, false);
+        const res = await askQuestion(questionToUse, analysisThoughts, false);
         setResult(res);
         
         if (res.session_id) {
           setSessionId(res.session_id);
         }
         
-        setConversationHistory(prev => [
-          ...prev,
-          { 
-            question: currentQuestion, 
-            answer: res.answer, 
-            timestamp: new Date(),
-            analysis: analysis
-          }
-        ]);
+              setConversationHistory(prev => [
+                ...prev,
+                { 
+                  question: questionToUse, 
+                  answer: res.answer, 
+                  timestamp: new Date(),
+                  analysis: analysis
+                }
+              ]);
 
         if (res.thoughts?.sqlGeneration) {
           setAnalysis(prev => ({
@@ -328,7 +342,7 @@ export default function FloatingWidget() {
               setConversationHistory(prev => [
                 ...prev,
                 { 
-                  question: currentQuestion, 
+                  question: questionToUse, 
                   answer: eventData.answer, 
                   timestamp: new Date(),
                   analysis: analysis
@@ -369,6 +383,7 @@ export default function FloatingWidget() {
     setCurrentQuestion(null);
     setAnalysis(null);
     setAnalysisThoughts("");
+    setEditedRephrasedQuestion("");
     setWaitingForConfirmation(false);
     setResult(null);
     setAnalyzing(false);
@@ -561,54 +576,99 @@ export default function FloatingWidget() {
                   isStreaming={isStreaming || analyzing}
                 />
                 
-                {/* Confirmation Buttons - Only show when waiting for confirmation AND not loading */}
+                {/* Rephrased Question Editor and Confirmation Buttons - Only show when waiting for confirmation AND not loading */}
                 {waitingForConfirmation && !loading && (
                   <div style={{ 
-                    display: "flex", 
-                    gap: "12px", 
                     marginTop: "20px",
                     padding: "20px",
                     background: "#f0f7ff",
                     borderRadius: "10px",
                     border: "2px solid #b3d9ff"
                   }}>
-                    <button
-                      onClick={handleConfirm}
-                      style={{
-                        flex: 1,
-                        padding: "14px 24px",
-                        background: "#1976d2",
-                        color: "white",
-                        border: "none",
-                        borderRadius: "8px",
-                        cursor: "pointer",
-                        fontSize: "16px",
-                        fontWeight: "bold",
-                        transition: "background-color 0.2s"
-                      }}
-                      onMouseEnter={(e) => e.target.style.background = "#1565c0"}
-                      onMouseLeave={(e) => e.target.style.background = "#1976d2"}
-                    >
-                      ✓ Confirm & Generate SQL
-                    </button>
-                    <button
-                      onClick={handleCancel}
-                      style={{
-                        flex: 1,
-                        padding: "14px 24px",
-                        background: "#f5f5f5",
-                        color: "#666",
-                        border: "2px solid #ddd",
-                        borderRadius: "8px",
-                        cursor: "pointer",
-                        fontSize: "16px",
-                        transition: "background-color 0.2s"
-                      }}
-                      onMouseEnter={(e) => e.target.style.background = "#e0e0e0"}
-                      onMouseLeave={(e) => e.target.style.background = "#f5f5f5"}
-                    >
-                      ✕ Cancel
-                    </button>
+                    {/* Editable Rephrased Question */}
+                    {analysis?.rephrasedQuestion && (
+                      <div style={{ marginBottom: "20px" }}>
+                        <label style={{ 
+                          display: "block", 
+                          marginBottom: "10px", 
+                          fontSize: "15px", 
+                          fontWeight: "bold",
+                          color: "#333"
+                        }}>
+                          🔄 Rephrased Question (Editable):
+                        </label>
+                        <textarea
+                          value={editedRephrasedQuestion}
+                          onChange={(e) => setEditedRephrasedQuestion(e.target.value)}
+                          style={{
+                            width: "100%",
+                            minHeight: "80px",
+                            padding: "12px",
+                            fontSize: "15px",
+                            border: "2px solid #b3d9ff",
+                            borderRadius: "8px",
+                            fontFamily: "inherit",
+                            resize: "vertical",
+                            lineHeight: "1.6",
+                            color: "#1976d2",
+                            background: "white"
+                          }}
+                          placeholder="Edit the rephrased question here..."
+                        />
+                        <div style={{ 
+                          marginTop: "8px", 
+                          fontSize: "12px", 
+                          color: "#666",
+                          fontStyle: "italic"
+                        }}>
+                          You can edit this question before confirming to generate SQL.
+                        </div>
+                      </div>
+                    )}
+                    
+                    {/* Confirmation Buttons */}
+                    <div style={{ 
+                      display: "flex", 
+                      gap: "12px"
+                    }}>
+                      <button
+                        onClick={handleConfirm}
+                        style={{
+                          flex: 1,
+                          padding: "14px 24px",
+                          background: "#1976d2",
+                          color: "white",
+                          border: "none",
+                          borderRadius: "8px",
+                          cursor: "pointer",
+                          fontSize: "16px",
+                          fontWeight: "bold",
+                          transition: "background-color 0.2s"
+                        }}
+                        onMouseEnter={(e) => e.target.style.background = "#1565c0"}
+                        onMouseLeave={(e) => e.target.style.background = "#1976d2"}
+                      >
+                        ✓ Confirm SQL
+                      </button>
+                      <button
+                        onClick={handleCancel}
+                        style={{
+                          flex: 1,
+                          padding: "14px 24px",
+                          background: "#f5f5f5",
+                          color: "#666",
+                          border: "2px solid #ddd",
+                          borderRadius: "8px",
+                          cursor: "pointer",
+                          fontSize: "16px",
+                          transition: "background-color 0.2s"
+                        }}
+                        onMouseEnter={(e) => e.target.style.background = "#e0e0e0"}
+                        onMouseLeave={(e) => e.target.style.background = "#f5f5f5"}
+                      >
+                        ✕ Cancel
+                      </button>
+                    </div>
                   </div>
                 )}
               </>

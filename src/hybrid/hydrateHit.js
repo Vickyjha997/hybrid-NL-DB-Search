@@ -387,6 +387,17 @@ export default async function hydrateHit(hit, prisma) {
               position: true,
               facultyId: true,
               parent_section_id: true,
+              faculty: {
+                select: {
+                  id: true,
+                  name: true,
+                  preferred_name: true,
+                  title: true,
+                  academic_partner: {
+                    select: { id: true, name: true, display_name: true },
+                  },
+                },
+              },
             },
           })
         );
@@ -403,6 +414,17 @@ export default async function hydrateHit(hit, prisma) {
               position: true,
               facultyId: true,
               parent_section_id: true,
+              faculty: {
+                select: {
+                  id: true,
+                  name: true,
+                  preferred_name: true,
+                  title: true,
+                  academic_partner: {
+                    select: { id: true, name: true, display_name: true },
+                  },
+                },
+              },
             },
           })
         );

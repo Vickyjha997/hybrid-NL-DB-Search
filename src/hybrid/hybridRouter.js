@@ -9,7 +9,7 @@ import { validateSafeSQL } from "./sqlValidator.js";
 import { parameterizeSQL } from "./sqlParameterizer.js";
 import { finalNaturalAnswer } from "./finalAnswerLLM.js";
 import { generateSessionId, getOrCreateSession, extendSession, storeChat } from "./sessionManager.js";
-import { getConversationHistory, buildSQLContext } from "./memoryContextBuilder.js";
+import { getConversationHistory, buildSQLContext, MAX_CONTEXT_CHATS } from "./memoryContextBuilder.js";
 import { apiKeyAuth } from "../middleware/apiKeyAuth.js";
 
 const { PrismaClient } = prismaPkg;
@@ -164,7 +164,7 @@ async function generateSQLLLM(question, conversationContext = '', thoughts = '')
     model: "gemini-2.5-pro",
   });
 
-  const prompt = `
+const prompt = `
 You are an expert PostgreSQL SQL generator for the Xite database.
 
 ALLOWED SCHEMA (DO NOT DEVIATE)
@@ -281,6 +281,7 @@ TASK
 ============================================================
 User question:
 ${question}
+${conversationContext ? `\n\nCONVERSATION CONTEXT (USE THIS TO RESOLVE PRONOUNS LIKE "he", "she", "they", "it"):\n${conversationContext}\n\nCRITICAL: If the question contains pronouns (he, she, they, it, his, her, their), look at the MOST RECENT conversation entry to identify the entity being referenced. Use the entity name from the most recent response.\n` : ''}
 
 Generate a single SELECT statement that:
 - Is valid PostgreSQL.
@@ -366,9 +367,6 @@ async function trySQL(sql) {
 
     return { ok: true, rows: cleaned };
   } catch (err) {
-    // #region agent log
-    fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:207',message:'SQL execution error',data:{error:err.message,sql:sql,stack:err.stack},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A,C'})}).catch(()=>{});
-    // #endregion
     console.error("\n❌ SQL ERROR:", err);
     return { ok: false, error: err.message };
   }
@@ -383,18 +381,24 @@ async function getEmbedding(text) {
   return result.embedding.values;
 }
 
-async function vectorFallback(question, k = 5) {
+async function vectorFallback(question, k = 7) {
   console.log("\n🟧 Running semantic fallback…");
 
   const emb = await getEmbedding(question);
   const vectorLiteral = `'[${emb.join(",")}]'`;
+
+  // Increase k to get more results, especially to find faculty records
+  // If question mentions faculty/professor/teacher, prioritize faculty type
+  const isFacultyQuery = /\b(faculty|professor|prof|teacher|instructor|lecturer|staff|alan|allan)\b/i.test(question);
+  const adjustedK = isFacultyQuery ? Math.max(k * 2, 10) : k;
+  
 
   const sql = `
     SELECT id, type, ref_id, content,
            (embedding <-> ${vectorLiteral}::vector) AS score
     FROM "semantic_index"
     ORDER BY embedding <-> ${vectorLiteral}::vector
-    LIMIT ${k};
+    LIMIT ${adjustedK};
   `;
 
   console.log("\n🟧 Vector SQL:\n", sql);
@@ -404,6 +408,32 @@ async function vectorFallback(question, k = 5) {
   console.log("\n🟧 VECTOR HITS:");
   console.log(JSON.stringify(rows, null, 2));
 
+  // If this is a faculty query but no direct faculty records found, try a second pass
+  if (isFacultyQuery && !rows.some(r => r.type === 'faculty' || r.type === 'Faculty')) {
+    console.log("\n🟧 No direct faculty records found, doing second pass search...");
+    
+    const facultySql = `
+      SELECT id, type, ref_id, content,
+             (embedding <-> ${vectorLiteral}::vector) AS score
+      FROM "semantic_index"
+      WHERE type = 'faculty' OR type = 'Faculty'
+      ORDER BY embedding <-> ${vectorLiteral}::vector
+      LIMIT 5;
+    `;
+    
+    const facultyRows = await prisma.$queryRawUnsafe(facultySql);
+    
+    if (facultyRows.length > 0) {
+      console.log("\n🟧 Found faculty records in second pass:");
+      console.log(JSON.stringify(facultyRows, null, 2));
+      // Merge with original results, prioritizing faculty records
+      const merged = [...facultyRows, ...rows.filter(r => r.type !== 'faculty' && r.type !== 'Faculty')];
+      // Sort by score and limit to adjustedK
+      merged.sort((a, b) => (b.score || 0) - (a.score || 0));
+      return merged.slice(0, adjustedK);
+    }
+  }
+
   return rows;
 }
 
@@ -411,28 +441,114 @@ async function vectorFallback(question, k = 5) {
    4. REFINE SQL USING CONTEXT (semantic hits)
 ===================================================== */
 async function refineSQLWithContext(question, contextJSON, conversationContext = '') {
+  
   const model = getModel("gemini-2.0-flash");
-
+  console.log("\n🟧 Refining SQL with context…");
+  console.log(contextJSON);
+  
+  // Extract exact names from semantic context for emphasis
+  // This includes nested objects (e.g., faculty.name from cohortFacultySectionItem.faculty)
+  // Also extract from original vector hit content if available
+  let extractedNames = [];
+  
+  try {
+    const contextData = JSON.parse(contextJSON);
+    if (Array.isArray(contextData)) {
+      contextData.forEach(item => {
+        if (item.data) {
+          // Direct name fields
+          if (item.data.name) extractedNames.push(item.data.name);
+          if (item.data.preferred_name) extractedNames.push(item.data.preferred_name);
+          if (item.data.faculty_name) extractedNames.push(item.data.faculty_name);
+          if (item.data.program_name) extractedNames.push(item.data.program_name);
+          if (item.data.cohort_name) extractedNames.push(item.data.cohort_name);
+          if (item.data.partner_name) extractedNames.push(item.data.partner_name);
+          if (item.data.title) extractedNames.push(item.data.title);
+          
+          // Nested faculty object (from cohortFacultySectionItem, etc.)
+          if (item.data.faculty) {
+            if (item.data.faculty.name) extractedNames.push(item.data.faculty.name);
+            if (item.data.faculty.preferred_name) extractedNames.push(item.data.faculty.preferred_name);
+          }
+          
+          // Nested academic_partner object
+          if (item.data.academic_partner) {
+            if (item.data.academic_partner.name) extractedNames.push(item.data.academic_partner.name);
+            if (item.data.academic_partner.display_name) extractedNames.push(item.data.academic_partner.display_name);
+          }
+          
+          // Nested program object
+          if (item.data.program) {
+            if (item.data.program.name) extractedNames.push(item.data.program.name);
+          }
+        }
+        
+        // Extract from original content if available (fallback)
+        if (item._originalContent) {
+          // Look for patterns like "Faculty: Name" in content
+          const facultyMatch = item._originalContent.match(/Faculty:\s*([^\n]+)/i);
+          if (facultyMatch && facultyMatch[1]) {
+            const facultyName = facultyMatch[1].trim();
+            // Only add if it looks like a real name (not just "Faculty" or section titles)
+            if (facultyName.length > 3 && !facultyName.toLowerCase().includes('section')) {
+              extractedNames.push(facultyName);
+            }
+          }
+        }
+      });
+    }
+  } catch (e) {
+    // If parsing fails, continue without extracted names
+  }
+  
+  // Remove duplicates and filter out empty strings
+  extractedNames = [...new Set(extractedNames.filter(n => n && n.trim()))];
+  
+  const extractedNamesSection = extractedNames.length > 0 
+    ? `\n\n🔴 CRITICAL: EXACT NAMES FOUND IN SEMANTIC CONTEXT:\n${extractedNames.map(n => `  - "${n}"`).join('\n')}\n\nYOU MUST USE THESE EXACT NAMES IN YOUR SQL, NOT THE SPELLING FROM THE USER QUESTION.\n`
+    : '';
+  
   const prompt = `
 You are an expert PostgreSQL SQL generator for the Xite database.
 This is the SECOND-PASS SQL REWRITE using semantic context.
 
 ============================================================
+🔴 CRITICAL INSTRUCTION - READ THIS FIRST
+============================================================
+The user question may contain TYPOS or INCORRECT SPELLING.
+The semantic context below contains the CORRECT, EXACT names from the database.
+YOU MUST IGNORE the spelling in the user question and USE ONLY the exact names from semantic context.
+
+${extractedNamesSection}
+
+============================================================
 YOUR INPUTS
 ============================================================
-1) User question:
+1) User question (MAY CONTAIN TYPOS - IGNORE SPELLING):
 ${question}
 ${conversationContext ? `\n${conversationContext}\n` : ''}
 
-2) Semantic hydrated context (REAL matched records):
+2) Semantic hydrated context (REAL matched records - USE THESE EXACT NAMES):
 ${contextJSON}
 
 This context contains TRUE table rows: Program, Cohort, Faculty, etc.
-USE THESE EXACT NAMES to fix:
-- Spelling mistakes
-- Abbreviations
-- Partial names
-- User shortcuts (e.g., "cornell ai program" → "Cornell Chief AI Officer Program")
+🔴 YOU MUST USE THE EXACT NAMES FROM THIS CONTEXT, NOT THE USER QUESTION.
+
+IMPORTANT: The context may contain:
+- Direct entity records (e.g., Faculty with name "Allan Filipowicz")
+- Related entities (e.g., cohortFacultySectionItem with nested faculty.name = "Allan Filipowicz")
+- Original content from semantic search (check _originalContent field for patterns like "Faculty: Name")
+
+🔴 EXTRACT NAMES FROM ALL SOURCES:
+- Direct: item.data.name, item.data.faculty_name
+- Nested: item.data.faculty.name, item.data.academic_partner.name
+- Content: item._originalContent may contain "Faculty: Name" patterns
+
+Examples of corrections needed:
+- User says "Alan" but context shows "Allan" → USE "Allan"
+- User says "cornel" but context shows "Cornell" → USE "Cornell"
+- User says "ai prog" but context shows "Cornell Chief AI Officer Program" → USE "Cornell Chief AI Officer Program"
+- If context has cohortFacultySectionItem with faculty.name = "Allan Filipowicz", use "Allan Filipowicz" (NOT "Alan")
 
 ============================================================
 STRICT SCHEMA RULES (DO NOT BREAK)
@@ -528,16 +644,20 @@ NEVER return only counts, dates, or single fields without identifiers.
 ============================================================
 FUZZY + EXACT MATCHING
 ============================================================
-You may:
-- Use ILIKE '%keyword%' on ANY text column.
-- Prefer using EXACT correct names found in semantic context.
+🔴 CRITICAL: The semantic context contains the CORRECT spelling.
+🔴 IGNORE the user question spelling completely.
+🔴 Extract the EXACT name from semantic context and use it in SQL.
 
 Example:
-User: "cornel ai program"
-Context: "Cornell Chief AI Officer Program"
+User question: "cornel ai program" or "Alan"
+Semantic context shows: "Cornell Chief AI Officer Program" or "Allan Filipowicz"
 
-→ YOU MUST use:
+→ YOU MUST use the EXACT name from context:
   "Program"."name" ILIKE '%Cornell Chief AI Officer Program%'
+  OR
+  "Faculty"."name" ILIKE '%Allan Filipowicz%'  (NOT '%Alan%')
+
+If the semantic context shows a name like "Allan Filipowicz", you MUST use "Allan" (with two L's), NOT "Alan" (with one L) from the user question.
 
 ============================================================
 ENUM RULES
@@ -563,6 +683,7 @@ Produce a single valid SQL SELECT statement.
   const resp = await model.generateContent(prompt);
   let refinedSQL = resp.response.text().trim();
   refinedSQL = refinedSQL.replace(/```sql|```/g, "").trim();
+  
   return refinedSQL;
 }
 
@@ -590,7 +711,7 @@ router.post("/analyze", async (req, res) => {
     let conversationHistory = [];
     let sqlContext = '';
     try {
-      conversationHistory = await getConversationHistory(sessionId);
+      conversationHistory = await getConversationHistory(sessionId, MAX_CONTEXT_CHATS, username);
       sqlContext = buildSQLContext(conversationHistory);
     } catch (contextError) {
       console.error('Context retrieval error (continuing anyway):', contextError);
@@ -656,9 +777,6 @@ Return ONLY valid JSON, no markdown.`;
         for await (const chunk of stream) {
           for (const candidate of chunk.candidates || []) {
             for (const part of candidate.content.parts || []) {
-              // #region agent log
-              fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:917',message:'Part structure check',data:{hasText:!!part.text,hasThought:!!part.thought,partKeys:Object.keys(part),thoughtValue:part.thought,textPreview:part.text?.substring(0,30)},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A'})}).catch(()=>{});
-              // #endregion
               if (part.text) {
                 // For analysis: Send ALL chunks as thoughts to show incremental streaming
                 // This matches user's example where thoughts appear character by character
@@ -666,9 +784,6 @@ Return ONLY valid JSON, no markdown.`;
                 if (part.thought) {
                   // Explicit thought from Gemini
                   thoughts += part.text;
-                  // #region agent log
-                  fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:665',message:'Writing analysis thought chunk (explicit)',data:{textLength:part.text.length,accumulatedLength:thoughts.length,textPreview:part.text.substring(0,50)},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A'})}).catch(()=>{});
-                  // #endregion
                   res.write(`event: thought\ndata: ${JSON.stringify(part.text)}\n\n`);
                   if (res.flush) res.flush();
                 } else {
@@ -676,13 +791,7 @@ Return ONLY valid JSON, no markdown.`;
                   // This includes JSON chunks which will show the analysis being built
                   thoughts += part.text;
                   answer += part.text; // Also accumulate for final parsing
-                  // #region agent log
-                  fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:672',message:'Writing analysis thought chunk (all chunks)',data:{textLength:part.text.length,accumulatedLength:thoughts.length,textPreview:part.text.substring(0,50)},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A'})}).catch(()=>{});
-                  // #endregion
                   res.write(`event: thought\ndata: ${JSON.stringify(part.text)}\n\n`);
-                  // #region agent log
-                  fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:675',message:'Analysis thought chunk written and flushed',data:{textLength:part.text.length,flushed:true},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'B'})}).catch(()=>{});
-                  // #endregion
                   if (res.flush) res.flush();
                 }
               }
@@ -754,15 +863,11 @@ router.post("/search", async (req, res) => {
     let conversationHistory = [];
     let sqlContext = '';
     try {
-      conversationHistory = await getConversationHistory(sessionId);
+      conversationHistory = await getConversationHistory(sessionId, MAX_CONTEXT_CHATS, username);
       sqlContext = buildSQLContext(conversationHistory);
     } catch (contextError) {
       console.error('Context retrieval error (continuing anyway):', contextError);
     }
-
-    // #region agent log
-    fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:398',message:'Question received',data:{question,isFeeQuestion:question.toLowerCase().includes('fee')||question.toLowerCase().includes('fees'),sessionId,hasHistory:conversationHistory.length>0},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A,B,C'})}).catch(()=>{});
-    // #endregion
 
     console.log("\n====================================================");
     console.log("📝 Incoming Question:", question);
@@ -931,40 +1036,30 @@ Generate a single SELECT statement that:
         let sql = "";
 
         for await (const chunk of stream) {
-          // #region agent log
-          fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:908',message:'Stream chunk received',data:{hasCandidates:!!chunk.candidates,candidateCount:chunk.candidates?.length||0},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A,B'})}).catch(()=>{});
-          // #endregion
           for (const candidate of chunk.candidates || []) {
             for (const part of candidate.content.parts || []) {
-              // #region agent log
-              fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:917',message:'Part structure check',data:{hasText:!!part.text,hasThought:!!part.thought,partKeys:Object.keys(part),thoughtValue:part.thought,textPreview:part.text?.substring(0,30)},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A'})}).catch(()=>{});
-              // #endregion
               if (part.text) {
-                // Check if it's a thought - Gemini might use different property names
+                // Check if it's a thought - use explicit thought property, not heuristics
+                // The thought property should be explicitly set by Gemini when using thinkingConfig
                 const isThought = part.thought === true || part.thought === 'true' || part.isThought === true || 
-                                  (part.metadata && part.metadata.isThought) || 
-                                  (candidate.content && candidate.content.role === 'model' && part.text && !part.text.trim().toUpperCase().startsWith('SELECT'));
+                                  (part.metadata && part.metadata.isThought);
                 
-                // #region agent log
-                fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:925',message:'Thought detection',data:{isThought,partThought:part.thought,textStartsWithSelect:part.text.trim().toUpperCase().startsWith('SELECT'),textLength:part.text.length},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A'})}).catch(()=>{});
-                // #endregion
+                // Check if text looks like SQL (starts with SELECT, contains SQL keywords, or is wrapped in markdown)
+                const textTrimmed = part.text.trim();
+                const looksLikeSQL = textTrimmed.toUpperCase().startsWith('SELECT') ||
+                                    textTrimmed.startsWith('```sql') ||
+                                    textTrimmed.startsWith('```') ||
+                                    (sql.length > 0 && !isThought); // If we already have SQL, continue accumulating
                 
-                if (isThought) {
+                // If it's explicitly marked as thought, treat as thought
+                // Otherwise, if it looks like SQL or we're already accumulating SQL, treat as SQL
+                if (isThought && !looksLikeSQL) {
                   sqlThoughts += part.text;
-                  // #region agent log
-                  fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:932',message:'Writing thought chunk',data:{textLength:part.text.length,accumulatedLength:sqlThoughts.length,textPreview:part.text.substring(0,50)},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A,B'})}).catch(()=>{});
-                  // #endregion
                   res.write(`event: sqlThought\ndata: ${JSON.stringify(part.text)}\n\n`);
                   // Force flush to ensure chunk is sent immediately
                   if (res.flush) res.flush();
-                  // #region agent log
-                  fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:937',message:'Thought chunk written and flushed',data:{textLength:part.text.length,flushed:true},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'B'})}).catch(()=>{});
-                  // #endregion
                 } else {
                   sql += part.text;
-                  // #region agent log
-                  fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:941',message:'Writing SQL chunk',data:{textLength:part.text.length,accumulatedLength:sql.length,textPreview:part.text.substring(0,50)},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A,B'})}).catch(()=>{});
-                  // #endregion
                   res.write(`event: sqlChunk\ndata: ${JSON.stringify(part.text)}\n\n`);
                   if (res.flush) res.flush();
                 }
@@ -976,6 +1071,7 @@ Generate a single SELECT statement that:
         sql = sql.trim();
         sql = sql.replace(/```sql|```/g, "").trim();
         sql = sql.replace(/;$/, "");
+
 
         // Execute SQL
         const sqlResult = await trySQL(sql);
@@ -1031,10 +1127,20 @@ Generate a single SELECT statement that:
         const hydrated = [];
         for (const hit of strong) {
           const obj = await hydrateHit(hit, prisma);
-          hydrated.push(obj);
+          if (obj) {
+            // Preserve original hit info for content extraction
+            hydrated.push({
+              ...obj,
+              _type: hit.type,
+              _id: hit.id,
+              _score: hit.score,
+              _originalContent: hit.content // Store original content for name extraction
+            });
+          }
         }
 
         const contextJSON = JSON.stringify(convertBigInt(hydrated), null, 2);
+        
         let refinedSQL = await refineSQLWithContext(question, contextJSON, sqlContext);
         refinedSQL = refinedSQL.replace(/;$/, "");
 
@@ -1079,26 +1185,14 @@ Generate a single SELECT statement that:
     const sqlGenerationThoughts = sqlGenerationResult.thoughts || '';
     firstSQL = firstSQL.replace(/;$/, "");
 
-    // #region agent log
-    fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:409',message:'SQL generated',data:{sql:firstSQL,containsCohortFee:firstSQL.toLowerCase().includes('cohortfee'),containsJoin:firstSQL.toLowerCase().includes('join')},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A,C'})}).catch(()=>{});
-    // #endregion
-
     console.log("\n🟦 LLM SQL Attempt:");
     console.log(firstSQL);
 
     const sqlResult = await trySQL(firstSQL);
 
-    // #region agent log
-    fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:415',message:'SQL execution result',data:{ok:sqlResult.ok,rowCount:sqlResult.rows?.length||0,hasError:!!sqlResult.error,error:sqlResult.error,firstRowKeys:sqlResult.rows?.[0]?Object.keys(sqlResult.rows[0]):[],hasIdentifier:sqlResult.rows?.[0]?Object.keys(sqlResult.rows[0]).some(k=>k.includes('name')||k.includes('title')):false},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A,B,C'})}).catch(()=>{});
-    // #endregion
-
     /* -------- STEP 2: DIRECT SQL SUCCESS -------- */
     if (sqlResult.ok && sqlResult.rows.length > 0) {
       const cleaned = sqlResult.rows;
-
-      // #region agent log
-      fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:418',message:'Before answer generation',data:{rowCount:cleaned.length,firstRow:cleaned[0],hasIdentifier:cleaned[0]?Object.keys(cleaned[0]).some(k=>k.includes('name')||k.includes('title')):false},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'B,D'})}).catch(()=>{});
-      // #endregion
 
       const answerResult = await finalNaturalAnswer(
         question,
@@ -1122,10 +1216,6 @@ Generate a single SELECT statement that:
       } catch (storageError) {
         console.error('Error storing chat (continuing anyway):', storageError);
       }
-
-      // #region agent log
-      fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:421',message:'Answer generated',data:{answer,answerLength:answer?.length||0,isEmpty:!answer||answer.trim().length===0},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'D'})}).catch(()=>{});
-      // #endregion
 
       return res.json({
         sql: firstSQL,
@@ -1180,10 +1270,6 @@ Generate a single SELECT statement that:
     const refinedResult = await trySQL(refinedSQL);
     const cleanedRefinedRows = refinedResult.ok ? refinedResult.rows : [];
 
-    // #region agent log
-    fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:463',message:'Refined SQL result',data:{ok:refinedResult.ok,rowCount:cleanedRefinedRows.length,firstRow:cleanedRefinedRows[0],hasIdentifier:cleanedRefinedRows[0]?Object.keys(cleanedRefinedRows[0]).some(k=>k.includes('name')||k.includes('title')):false},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A,B,C'})}).catch(()=>{});
-    // #endregion
-
     console.log("\n🟩 CLEANED REFINED SQL ROWS:");
     console.log(JSON.stringify(cleanedRefinedRows, null, 2));
 
@@ -1210,10 +1296,6 @@ Generate a single SELECT statement that:
       console.error('Error storing chat (continuing anyway):', storageError);
     }
 
-    // #region agent log
-    fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:469',message:'Final answer from refined SQL',data:{answer,answerLength:answer?.length||0,isEmpty:!answer||answer.trim().length===0},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'D'})}).catch(()=>{});
-    // #endregion
-
     return res.json({
       refinedSQL,
       answer,
@@ -1223,9 +1305,6 @@ Generate a single SELECT statement that:
       }
     });
   } catch (err) {
-    // #region agent log
-    fetch('http://127.0.0.1:7243/ingest/eaae1469-2ae4-4b63-bb16-534f731838ab',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'hybridRouter.js:480',message:'Error caught',data:{error:err.message,stack:err.stack},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A,C'})}).catch(()=>{});
-    // #endregion
     console.error("❌ Router error:", err);
     res.status(500).json({ error: err.message });
   }
